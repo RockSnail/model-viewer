@@ -7,6 +7,7 @@ import { fileName, isModelPath, loadModel, type Model } from "./viewer/model";
 import { createViewport, type ViewMetrics } from "./viewer/viewport";
 import { inspectScene, type DisplayMode, type SceneNode } from "./viewer/inspection";
 import UVPreview from "./viewer/UVPreview.vue";
+import DiagnosticsPanel from "./viewer/DiagnosticsPanel.vue";
 import type { Texture } from "three";
 import { createRenderEngine, type Backend, type BackendPreference, type RenderEngine } from "./viewer/renderer";
 
@@ -25,7 +26,7 @@ const switchingBackend = ref(false);
 const backendNotice = ref("");
 const showSample = ref(true);
 const showGrid = ref(saved.grid !== false);
-const showAxes = ref(saved.axes !== false);
+const showAxes = ref(saved.axes === true);
 const projection = ref<"perspective" | "orthographic">(saved.projection === "orthographic" ? "orthographic" : "perspective");
 const studio = ref(saved.studio === true);
 const exposure = ref(Number.isFinite(saved.exposure) ? Math.max(-3, Math.min(3, saved.exposure)) : 0);
@@ -64,6 +65,28 @@ const playhead = ref(0);
 const playing = ref(false);
 const loop = ref(true);
 const treePane = ref<HTMLElement>();
+const propertyPane = ref<HTMLElement>();
+const editor = ref<HTMLElement>();
+type SidePanel = "scene" | "properties";
+type InspectorPage = "node" | "model" | "diagnostics";
+const narrowQuery = window.matchMedia("(max-width: 1000px)");
+const narrow = ref(narrowQuery.matches);
+const openPanels = ref({ scene: true, properties: true });
+const overlayPanel = ref<SidePanel>();
+const sceneVisible = computed(() => narrow.value ? overlayPanel.value === "scene" : openPanels.value.scene);
+const propertiesVisible = computed(() => narrow.value ? overlayPanel.value === "properties" : openPanels.value.properties);
+const panelWidths = ref({ scene: 224, properties: 264 });
+const inspectorPage = ref<InspectorPage>("model");
+const diagnosticCount = ref<number>();
+const inspectorPages = [
+  { id: "node", label: "节点" },
+  { id: "model", label: "模型" },
+  { id: "diagnostics", label: "诊断" },
+] as const;
+let panelDrag: { panel: SidePanel; start: number; width: number } | undefined;
+watch([inspectorPage, selection], () => {
+  if (propertyPane.value) propertyPane.value.scrollTop = 0;
+}, { flush: "post" });
 const chosenNode = computed(() => selection.value && inspection.value?.nodes.get(selection.value) || undefined);
 const duration = computed(() => clips.value[clipIndex.value]?.duration ?? 0);
 const numberFormat = new Intl.NumberFormat("zh-CN");
@@ -116,6 +139,8 @@ onMounted(() => {
       });
     }
     window.addEventListener("keydown", onShortcut);
+    window.addEventListener("click", dismissMenus);
+    narrowQuery.addEventListener("change", updateNarrowLayout);
   } catch (error) {
     console.error("无法初始化桌面事件", error);
   }
@@ -127,9 +152,69 @@ onBeforeUnmount(() => {
   unlistenDrop?.();
   clearInterval(watchTimer);
   window.removeEventListener("keydown", onShortcut);
+  window.removeEventListener("click", dismissMenus);
+  narrowQuery.removeEventListener("change", updateNarrowLayout);
   viewport?.dispose();
   activeModel?.dispose();
 });
+
+function updateNarrowLayout(event: MediaQueryListEvent) {
+  narrow.value = event.matches;
+  overlayPanel.value = undefined;
+}
+
+function togglePanel(panel: SidePanel) {
+  if (narrow.value) overlayPanel.value = overlayPanel.value === panel ? undefined : panel;
+  else openPanels.value[panel] = !openPanels.value[panel];
+  if (panel === "scene" && sceneVisible.value) revealSelectedRow();
+}
+
+// 拖动和方向键共用宽度限制，给视口留出操作空间
+function resizePanel(panel: SidePanel, width: number) {
+  const max = Math.min(400, Math.floor((editor.value?.clientWidth ?? 1000) * 0.27));
+  panelWidths.value[panel] = Math.max(180, Math.min(max, width));
+}
+
+function startPanelDrag(panel: SidePanel, event: PointerEvent) {
+  if (event.button !== 0) return;
+  const divider = event.currentTarget as HTMLElement;
+  const sibling = panel === "scene" ? divider.previousElementSibling : divider.nextElementSibling;
+  if (!sibling) return;
+  divider.setPointerCapture(event.pointerId);
+  panelDrag = { panel, start: event.clientX, width: sibling.getBoundingClientRect().width };
+}
+
+function movePanelDrag(event: PointerEvent) {
+  const divider = event.currentTarget as HTMLElement;
+  if (!panelDrag || !divider.hasPointerCapture(event.pointerId)) return;
+  const { panel, start, width } = panelDrag;
+  resizePanel(panel, width + (event.clientX - start) * (panel === "scene" ? 1 : -1));
+}
+
+function resizePanelWithKey(panel: SidePanel, event: KeyboardEvent) {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  const divider = event.currentTarget as HTMLElement;
+  const sibling = panel === "scene" ? divider.previousElementSibling : divider.nextElementSibling;
+  if (!sibling) return;
+  const direction = event.key === "ArrowRight" ? 1 : -1;
+  resizePanel(panel, sibling.getBoundingClientRect().width + 16 * direction * (panel === "scene" ? 1 : -1));
+}
+
+function dismissMenus(event: MouseEvent) {
+  if (!(event.target instanceof Element)) return;
+  const current = event.target.closest("details.popup");
+  document.querySelectorAll<HTMLDetailsElement>(".popup[open]").forEach(menu => {
+    if (menu !== current) menu.open = false;
+  });
+}
+
+function closeMenu(event: Event) {
+  const menu = (event.currentTarget as HTMLElement).closest("details");
+  if (!menu) return;
+  menu.open = false;
+  menu.querySelector("summary")?.focus();
+}
 
 function applyPreferences(target = viewport) {
   target?.setGridVisible(showGrid.value);
@@ -275,8 +360,7 @@ async function checkFile() {
 }
 
 async function openRecent(path: string, event: MouseEvent) {
-  const menu = (event.currentTarget as HTMLElement).closest("details");
-  if (menu) menu.open = false;
+  closeMenu(event);
   const id = requestId;
   try {
     await invoke("authorize_recent", { path });
@@ -313,6 +397,20 @@ async function saveScreenshot() {
 
 function onShortcut(event: KeyboardEvent) {
   if (event.repeat || event.altKey) return;
+  if (event.key === "Escape") {
+    const menu = document.querySelector<HTMLDetailsElement>(".popup[open]");
+    if (menu) {
+      menu.open = false;
+      menu.querySelector("summary")?.focus();
+      return;
+    }
+    if (overlayPanel.value) {
+      const panel = overlayPanel.value;
+      overlayPanel.value = undefined;
+      document.getElementById(`${panel}-toggle`)?.focus();
+      return;
+    }
+  }
   if (event.key === "F11" || (event.key === "Escape" && full.value)) {
     event.preventDefault();
     void toggleFullscreen();
@@ -355,6 +453,7 @@ async function showTexture(texture: Texture, name: string) {
 function selectNode(id?: string, reveal = false) {
   selection.value = id;
   const object = chosenNode.value;
+  inspectorPage.value = object ? "node" : "model";
   viewport?.select(object);
   materials.value = viewport?.materials(object) ?? [];
   textureRequestId++;
@@ -363,6 +462,10 @@ function selectNode(id?: string, reveal = false) {
   for (let parent = object.parent; parent && inspection.value.nodes.has(parent.uuid); parent = parent.parent) {
     expanded.value.add(parent.uuid);
   }
+  revealSelectedRow();
+}
+
+function revealSelectedRow() {
   void nextTick(() => treePane.value?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" }));
 }
 
@@ -399,6 +502,8 @@ function toggleIsolation() {
 
 function resetInspection(next?: Model, summary?: ReturnType<typeof inspectScene>) {
   inspection.value = summary;
+  if (!summary) overlayPanel.value = undefined;
+  diagnosticCount.value = undefined;
   expanded.value = new Set(inspection.value ? [inspection.value.tree.id] : []);
   isolated.value = undefined;
   visibilityOverrides.clear();
@@ -426,9 +531,14 @@ function changeClip(index: number) {
 const dimensions = computed(() => {
   const size = inspection.value?.size;
   if (!size) return "—";
-  const unit = /\.glb$/i.test(displayedName.value) ? "m" : "场景单位";
-  return `${size.map((value) => dimensionFormat.format(value)).join(" × ")} ${unit}`;
+  return `${size.map((value) => dimensionFormat.format(value)).join(" × ")} ${modelUnit.value}`;
 });
+const modelUnit = computed(() => /\.glb$/i.test(displayedName.value) ? "m" : "场景单位");
+
+function locateDiagnostic(id: string) {
+  selectNode(id, true);
+  viewport?.focus();
+}
 
 async function openPath(path: string, folder?: string) {
   if (!viewport || switchingBackend.value) return;
@@ -440,7 +550,6 @@ async function openPath(path: string, folder?: string) {
     return;
   }
 
-  missingTextures.value = [];
   request.value = { path, folder };
   loading.value = true;
   const started = performance.now();
@@ -483,7 +592,7 @@ async function openPath(path: string, folder?: string) {
 async function choosePath(kind: "model" | "folder") {
   if (dialogOpen.value || switchingBackend.value || !ready.value) return;
   const id = requestId;
-  const current = request.value;
+  const current = kind === "folder" ? (watchedModel ?? request.value) : request.value;
   dialogOpen.value = true;
   try {
     const path = await invoke<string | null>(kind === "model" ? "pick_model" : "pick_texture_folder");
@@ -523,27 +632,31 @@ function toggleSample() {
 <template>
   <main class="workspace">
     <header class="toolbar">
-      <h1>模型预览</h1>
-      <div class="actions" v-if="ready">
-        <button class="primary" type="button" :disabled="dialogOpen || switchingBackend" @click="choosePath('model')">打开模型</button>
-        <details v-if="recent.length" class="popup recent-menu">
-          <summary>最近打开</summary>
+      <div class="actions toolbar-group" v-if="ready">
+        <button class="primary" type="button" title="Ctrl+O" :disabled="dialogOpen || switchingBackend" @click="choosePath('model')">打开模型</button>
+        <details class="popup file-menu">
+          <summary>文件</summary>
           <div class="popup-content">
-            <button v-for="path in recent" :key="path" :title="path" type="button" :disabled="switchingBackend" @click="openRecent(path, $event)">{{ fileName(path) }}</button>
+            <template v-if="request">
+              <button type="button" title="Ctrl+R" :disabled="loading || switchingBackend" @click="closeMenu($event); openPath(request.path, request.folder)">重新加载</button>
+              <button type="button" :disabled="switchingBackend" @click="closeMenu($event); closeModel()">关闭模型</button>
+            </template>
+            <button v-if="!displayedName" type="button" @click="closeMenu($event); toggleSample()">{{ showSample ? '关闭测试场景' : '打开测试场景' }}</button>
+            <div v-if="recent.length" class="recent-files">
+              <span class="muted">最近打开</span>
+              <button v-for="path in recent" :key="path" :title="path" type="button" :disabled="switchingBackend" @click="openRecent(path, $event)">{{ fileName(path) }}</button>
+            </div>
           </div>
         </details>
-        <button type="button" :disabled="!request || loading || switchingBackend" @click="request && openPath(request.path, request.folder)">重新加载</button>
-        <button type="button" :disabled="!request || switchingBackend" @click="closeModel">关闭模型</button>
+      </div>
+      <div v-if="inspection" class="actions toolbar-group panel-toggles" aria-label="工作区面板">
+        <button id="scene-toggle" type="button" :aria-expanded="sceneVisible" aria-controls="scene-panel" @click="togglePanel('scene')">场景树</button>
+        <button id="properties-toggle" type="button" :aria-expanded="propertiesVisible" aria-controls="properties-panel" @click="togglePanel('properties')">检查器</button>
+      </div>
+      <div v-if="ready" class="actions toolbar-group toolbar-end">
         <button type="button" title="Ctrl+S" :disabled="dialogOpen || switchingBackend" @click="saveScreenshot">截图</button>
         <button type="button" title="F11" :aria-pressed="full" @click="toggleFullscreen">{{ full ? '退出全屏' : '全屏' }}</button>
       </div>
-      <select class="backend-select" :value="backendPreference" aria-label="渲染后端"
-        :disabled="switchingBackend || loading || dialogOpen"
-        @change="switchBackend(($event.target as HTMLSelectElement).value as BackendPreference)">
-        <option value="auto">自动</option>
-        <option value="webgpu">WebGPU</option>
-        <option value="webgl">WebGL 2</option>
-      </select>
     </header>
 
     <div v-if="backendNotice" class="backend-notice" role="status">
@@ -556,19 +669,24 @@ function toggleSample() {
         @click="switchBackend('webgl')">使用 WebGL 2</button>
     </div>
 
-    <div class="editor" :class="{ inspecting: inspection }">
-      <aside v-if="inspection" class="scene-panel panel" aria-labelledby="scene-title">
+    <div ref="editor" class="editor" :class="{ narrow }"
+      :style="{ '--scene-width': `${panelWidths.scene}px`, '--properties-width': `${panelWidths.properties}px` }">
+      <aside v-if="inspection" v-show="sceneVisible" id="scene-panel" class="scene-panel panel" aria-labelledby="scene-title">
         <h2 id="scene-title">场景树</h2>
         <div ref="treePane" class="scene-rows" role="group" aria-label="场景节点">
           <div v-for="{ node, depth } in sceneRows" :key="node.id" class="scene-row"
-            :class="{ hidden: !visibleNodes?.has(node.id) }" :style="{ paddingInlineStart: `${Math.min(depth, 12) * 12}px` }">
+            :class="{ hidden: !visibleNodes?.has(node.id), selected: selection === node.id }"
+            :style="{ paddingInlineStart: `${6 + Math.min(depth, 10) * 10}px` }">
             <button v-if="node.children.length" class="expander" type="button" :aria-expanded="expanded.has(node.id)"
               :aria-label="`${expanded.has(node.id) ? '折叠' : '展开'} ${node.name}`" @click="toggleExpanded(node.id)">
               {{ expanded.has(node.id) ? '▾' : '▸' }}
             </button>
             <span v-else class="expander-spacer" aria-hidden="true"></span>
-            <button type="button" class="node-name" :aria-current="selection === node.id ? 'true' : undefined" :title="node.name"
-              @click="selectNode(node.id)" @dblclick="viewport?.focus()">{{ node.name }}</button>
+            <button type="button" class="node-name" :aria-current="selection === node.id ? 'true' : undefined"
+              :title="`${node.name} · ${node.type}`" @click="selectNode(node.id)" @dblclick="viewport?.focus()">
+              <span class="node-icon" :class="node.type.endsWith('Mesh') ? 'mesh' : node.type === 'Bone' ? 'bone' : 'group'" aria-hidden="true"></span>
+              <span class="node-label">{{ node.name }}</span>
+            </button>
           </div>
         </div>
         <div class="panel-actions actions">
@@ -580,41 +698,54 @@ function toggleSample() {
           </button>
         </div>
       </aside>
+      <div v-if="inspection && sceneVisible && !narrow" class="panel-divider" role="separator" tabindex="0"
+        aria-label="调整场景树宽度" aria-orientation="vertical" aria-controls="scene-panel"
+        aria-valuemin="180" aria-valuemax="400" :aria-valuenow="panelWidths.scene"
+        @pointerdown="startPanelDrag('scene', $event)" @pointermove="movePanelDrag" @lostpointercapture="panelDrag = undefined"
+        @keydown="resizePanelWithKey('scene', $event)"></div>
 
       <section class="stage" :class="{ dragging }" aria-label="3D 视口">
-        <div ref="host" class="canvas-host"></div>
-        <div v-if="ready" class="view-tools actions" aria-label="视口工具">
-          <button v-if="!displayedName" type="button" :aria-pressed="showSample" @click="toggleSample">测试场景</button>
-          <button type="button" @click="viewport?.resetView()">重置视角</button>
+        <div ref="host" class="canvas-host" :class="{ 'show-orientation': ready && (displayedName || showSample) }"></div>
+        <div v-if="ready && (displayedName || showSample)" class="view-tools actions" role="group" aria-label="视口工具">
           <button type="button" :disabled="!displayedName && !showSample" @click="viewport?.focus()">聚焦</button>
-          <button type="button" @click="viewport?.setView('front')">前视</button>
-          <button type="button" @click="viewport?.setView('side')">侧视</button>
-          <button type="button" @click="viewport?.setView('top')">顶视</button>
-          <button type="button" :aria-pressed="showGrid" @click="showGrid = !showGrid; viewport?.setGridVisible(showGrid)">网格</button>
-          <button type="button" :aria-pressed="showAxes" @click="showAxes = !showAxes; viewport?.setAxesVisible(showAxes)">坐标轴</button>
-          <button v-if="inspection?.bones" type="button" :aria-pressed="showBones"
-            @click="showBones = !showBones; viewport?.setSkeletonVisible(showBones)">骨骼</button>
-          <select v-if="inspection" v-model="mode" aria-label="显示模式" @change="viewport?.setDisplayMode(mode)">
-            <option value="original">默认材质</option>
-            <option value="solid">纯色</option>
-            <option value="wireframe">线框</option>
-          </select>
-            <details class="popup view-menu">
-              <summary>视口设置</summary>
-              <div class="popup-content view-settings">
-                <label>投影 <select v-model="projection"><option value="perspective">透视</option><option value="orthographic">正交</option></select></label>
-                <label><input v-model="studio" type="checkbox" />HDR 影棚光</label>
-                <label>曝光 {{ exposure.toFixed(1) }} EV <input v-model.number="exposure" type="range" min="-3" max="3" step="0.1" /></label>
-              </div>
-            </details>
-            <button v-if="inspection" type="button" :aria-pressed="measuring" @click="measuring = !measuring; viewport?.setMeasuring(measuring)">测距</button>
+          <button type="button" @click="viewport?.resetView()">重置</button>
+          <details class="popup view-menu">
+            <summary>视角</summary>
+            <div class="popup-content view-settings">
+              <button type="button" @click="viewport?.setView('front'); closeMenu($event)">前视</button>
+              <button type="button" @click="viewport?.setView('side'); closeMenu($event)">侧视</button>
+              <button type="button" @click="viewport?.setView('top'); closeMenu($event)">顶视</button>
+              <label>投影 <select v-model="projection"><option value="perspective">透视</option><option value="orthographic">正交</option></select></label>
+            </div>
+          </details>
+          <details class="popup view-menu">
+            <summary>显示</summary>
+            <div class="popup-content view-settings">
+              <label v-if="inspection">显示模式
+                <select v-model="mode" @change="viewport?.setDisplayMode(mode)">
+                  <option value="original">默认材质</option>
+                  <option value="solid">纯色</option>
+                  <option value="wireframe">线框</option>
+                </select>
+              </label>
+              <label><input v-model="showGrid" type="checkbox" />网格</label>
+              <label><input v-model="showAxes" type="checkbox" />场景坐标轴</label>
+              <label v-if="inspection?.bones"><input v-model="showBones" type="checkbox" @change="viewport?.setSkeletonVisible(showBones)" />骨骼</label>
+              <label><input v-model="studio" type="checkbox" />HDR 影棚光</label>
+              <label>曝光 {{ exposure.toFixed(1) }} EV <input v-model.number="exposure" type="range" min="-3" max="3" step="0.1" /></label>
+            </div>
+          </details>
+          <button v-if="inspection" type="button" :aria-pressed="measuring" @click="measuring = !measuring; viewport?.setMeasuring(measuring)">测距</button>
         </div>
         <p v-if="switchingBackend" class="notice" role="status">正在切换渲染后端…</p>
         <p v-else-if="!ready" class="notice" role="status">3D 视口不可用，请检查显卡驱动和硬件加速设置。</p>
         <p v-else-if="dragging" class="notice" role="status">松开鼠标以打开模型</p>
         <p v-else-if="loading" class="notice" role="status">正在加载 {{ request && fileName(request.path) }}…</p>
-        <p v-else-if="!displayedName && !showSample" class="notice" role="status">拖入 GLB 或 FBX 文件</p>
-          <aside v-if="errorMessage || missingTextures.length || changeNotice || measuring || actionMessage" class="messages" aria-live="polite">
+        <div v-else-if="!displayedName && !showSample" class="notice empty-state">
+          <button class="primary" type="button" :disabled="dialogOpen" @click="choosePath('model')">打开模型</button>
+          <p>也可拖入 GLB 或 FBX 文件</p>
+        </div>
+          <aside v-if="errorMessage || changeNotice || measuring || actionMessage" class="messages" aria-live="polite">
           <p v-if="errorMessage" class="error">{{ errorMessage }}</p>
             <p v-if="actionMessage">{{ actionMessage }}</p>
             <p v-if="measuring">
@@ -624,30 +755,40 @@ function toggleSample() {
               <p>{{ changeNotice === 'unavailable' ? '当前模型文件暂时不可读，已保留预览。' : '当前模型文件已改变。' }}</p>
               <button type="button" :disabled="loading" @click="watchedModel && openPath(watchedModel.path, watchedModel.folder)">重载当前模型</button>
             </template>
-          <template v-if="missingTextures.length">
-            <p>缺失或无法读取的贴图</p>
-            <ul><li v-for="name in missingTextures" :key="name">{{ name }}</li></ul>
-            <button type="button" :disabled="dialogOpen" @click="choosePath('folder')">选择贴图目录并重试</button>
-          </template>
         </aside>
       </section>
 
-      <aside v-if="inspection" class="properties panel" aria-labelledby="properties-title">
-        <h2 id="properties-title">属性</h2>
-        <div class="property-content">
-          <dl class="stats">
-            <dt>网格</dt><dd>{{ numberFormat.format(inspection.meshes) }}</dd>
-            <dt>顶点</dt><dd>{{ numberFormat.format(inspection.vertices) }}</dd>
-            <dt>三角面</dt><dd>{{ numberFormat.format(inspection.triangles) }}</dd>
-            <dt class="size-label">包围盒（X × Y × Z）</dt><dd class="size-value">{{ dimensions }}</dd>
-          </dl>
-          <details class="inspector-details">
-            <summary>性能</summary>
-            <p>{{ (modelBytes / 1048576).toFixed(2) }} MiB · 加载 {{ Math.round(loadTime) }} ms</p>
-            <button type="button" :disabled="sampling" @click="sampleFrames">{{ sampling ? '采样中…' : '采样帧时间' }}</button>
-            <p v-if="metrics">中位数 {{ metrics.median.toFixed(1) }} ms · P95 {{ metrics.p95.toFixed(1) }} ms<br />几何 {{ metrics.geometries }} · 纹理 {{ metrics.textures }}</p>
-          </details>
-          <section class="node-properties" aria-label="所选节点属性">
+      <div v-if="inspection && propertiesVisible && !narrow" class="panel-divider" role="separator" tabindex="0"
+        aria-label="调整检查器宽度" aria-orientation="vertical" aria-controls="properties-panel"
+        aria-valuemin="180" aria-valuemax="400" :aria-valuenow="panelWidths.properties"
+        @pointerdown="startPanelDrag('properties', $event)" @pointermove="movePanelDrag" @lostpointercapture="panelDrag = undefined"
+        @keydown="resizePanelWithKey('properties', $event)"></div>
+      <aside v-if="inspection" v-show="propertiesVisible" id="properties-panel" class="properties panel" aria-label="检查器">
+        <div class="inspector-pages" role="group" aria-label="检查器内容">
+          <button v-for="page in inspectorPages" :key="page.id" type="button" :aria-pressed="inspectorPage === page.id"
+            @click="inspectorPage = page.id">
+            {{ page.label }}<span v-if="page.id === 'diagnostics' && diagnosticCount" class="diagnostic-count">{{ diagnosticCount }}</span>
+          </button>
+        </div>
+        <div ref="propertyPane" class="property-content">
+          <section v-show="inspectorPage === 'model'" class="model-properties" aria-label="模型统计">
+            <dl class="stats">
+              <dt>网格</dt><dd>{{ numberFormat.format(inspection.meshes) }}</dd>
+              <dt>顶点</dt><dd>{{ numberFormat.format(inspection.vertices) }}</dd>
+              <dt>三角面</dt><dd>{{ numberFormat.format(inspection.triangles) }}</dd>
+              <dt class="size-label">包围盒（X × Y × Z）</dt><dd class="size-value">{{ dimensions }}</dd>
+            </dl>
+            <details class="inspector-details">
+              <summary>性能</summary>
+              <p>{{ (modelBytes / 1048576).toFixed(2) }} MiB · 加载 {{ Math.round(loadTime) }} ms</p>
+              <button type="button" :disabled="sampling" @click="sampleFrames">{{ sampling ? '采样中…' : '采样帧时间' }}</button>
+              <p v-if="metrics">中位数 {{ metrics.median.toFixed(1) }} ms · P95 {{ metrics.p95.toFixed(1) }} ms<br />几何 {{ metrics.geometries }} · 纹理 {{ metrics.textures }}</p>
+            </details>
+          </section>
+          <DiagnosticsPanel v-show="inspectorPage === 'diagnostics'" :summary="inspection" :missing-textures="missingTextures" :unit="modelUnit"
+            :busy="dialogOpen || loading || switchingBackend" @count="diagnosticCount = $event"
+            @locate="locateDiagnostic" @find-textures="choosePath('folder')" />
+          <section v-show="inspectorPage === 'node'" class="node-properties" aria-label="所选节点属性">
             <h3>{{ chosenNode ? chosenNode.name || chosenNode.type : '所选节点' }}</h3>
             <p v-if="!chosenNode" class="muted">点击模型或场景树查看材质</p>
             <template v-else>
@@ -691,8 +832,17 @@ function toggleSample() {
 
     <footer class="statusbar">
       <span class="model-name" :title="displayedName">{{ displayedName || (showSample ? "测试场景" : "暂无模型") }}</span>
-      <span v-if="ready" class="gestures">左键旋转 · 右键平移 · 滚轮缩放</span>
-      <span class="active-backend" :data-backend="activeBackend">{{ activeBackend === 'webgpu' ? 'WebGPU' : activeBackend === 'webgl' ? 'WebGL 2' : '渲染不可用' }}</span>
+      <span v-if="ready && !displayedName" class="gestures">左键旋转 · 右键平移 · 滚轮缩放</span>
+      <details class="popup backend-menu">
+        <summary class="active-backend" title="渲染后端">{{ activeBackend === 'webgpu' ? 'WebGPU' : activeBackend === 'webgl' ? 'WebGL 2' : '渲染不可用' }}</summary>
+        <div class="popup-content">
+          <span class="muted">渲染后端</span>
+          <button v-for="option in [{ id: 'auto', label: '自动' }, { id: 'webgpu', label: 'WebGPU' }, { id: 'webgl', label: 'WebGL 2' }] as const"
+            :key="option.id" type="button" :aria-pressed="backendPreference === option.id"
+            :disabled="switchingBackend || loading || dialogOpen"
+            @click="closeMenu($event); switchBackend(option.id)">{{ option.label }}</button>
+        </div>
+      </details>
     </footer>
   </main>
 </template>
@@ -701,8 +851,14 @@ function toggleSample() {
 :root {
   font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
   color-scheme: dark;
+  --chrome: #11171f;
+  --surface: #191f28;
+  --surface-raised: #222b37;
+  --edge: #303b49;
+  --text-muted: #aebdcc;
+  --accent: #aaf2e3;
   color: #e4edf4;
-  background: #11171f;
+  background: var(--chrome);
 }
 
 * { box-sizing: border-box; }
@@ -719,31 +875,37 @@ body { margin: 0; }
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px 16px;
-  padding: 10px 16px;
-  background: #11171f;
+  gap: 6px 12px;
+  padding: 5px 12px;
+  background: var(--chrome);
 }
 
-.toolbar { border-bottom: 1px solid #303d4d; }
-h1 { margin: 0; font-size: 16px; font-weight: 650; }
-.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.toolbar { min-height: 46px; justify-content: flex-start; border-bottom: 1px solid var(--edge); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.toolbar-end { margin-inline-start: auto; }
+.panel-toggles { padding-inline-start: 12px; border-inline-start: 1px solid var(--edge); }
 
 button, select {
-  padding: 6px 10px;
-  border: 1px solid #425365;
-  border-radius: 5px;
-  background: #222d3a;
+  padding: 5px 9px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
   color: inherit;
   font: inherit;
   font-size: 13px;
   cursor: pointer;
 }
 
-button[aria-pressed="true"] { color: #aaf2e3; border-color: #519187; background: #203c3c; }
-.primary { background: #aaf2e3; color: #132d2d; border-color: #aaf2e3; font-weight: 650; }
+select { border-color: var(--edge); background: var(--surface); }
+button[aria-pressed="true"], .panel-toggles button[aria-expanded="true"] { color: var(--accent); background: #203736; }
+.primary { background: var(--accent); color: #132d2d; font-weight: 650; }
 button:disabled { cursor: default; opacity: 0.5; }
-button:hover:not(:disabled) { filter: brightness(1.2); }
-button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid #9af6e5; outline-offset: 2px; }
+button:hover:not(:disabled), .popup summary:hover { background: var(--surface-raised); }
+.primary:hover:not(:disabled) { background: #c6faef; }
+button:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible, .panel-divider:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .toolbar { position: relative; z-index: 3; }
 .toolbar { grid-area: toolbar; }
 .backend-notice { grid-area: notice; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 6px 16px; border-bottom: 1px solid #604d36; color: #ffe0b5; background: #221d19; font-size: 13px; overflow-wrap: anywhere; }
@@ -751,36 +913,68 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 .animation-bar { grid-area: animation; }
 .statusbar { grid-area: status; }
 .popup { position: relative; pointer-events: auto; }
-.popup summary { padding: 6px 10px; border: 1px solid #425365; border-radius: 5px; background: #222d3a; font-size: 13px; cursor: pointer; }
-.popup-content { position: absolute; z-index: 2; top: calc(100% + 5px); inset-inline-start: 0; min-width: 145px; max-width: min(240px, 52vw); padding: 8px; display: grid; gap: 6px; background: #151c25; border: 1px solid #425365; border-radius: 6px; box-shadow: 0 8px 20px #0a0e14ab; }
+.popup > summary { padding: 5px 8px; border-radius: 6px; list-style: none; font-size: 13px; white-space: nowrap; cursor: pointer; }
+.popup > summary::after { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 1px 3px 7px; border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg); }
+.popup[open] > summary { background: var(--surface-raised); }
+.popup-content {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 5px);
+  inset-inline-start: 0;
+  width: max-content;
+  min-width: 146px;
+  max-width: min(260px, 75vw);
+  max-height: min(55dvh, 360px);
+  overflow: auto;
+  padding: 6px;
+  display: grid;
+  gap: 4px;
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px #080b10b0;
+}
 .popup-content button { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
-.view-menu .popup-content { inset-inline-start: auto; inset-inline-end: 0; }
-.view-settings label { display: grid; gap: 3px; font-size: 13px; }
+.recent-files { display: grid; min-width: 0; gap: 3px; }
+.recent-files .muted, .backend-menu .popup-content > span { padding: 4px 8px; font-size: 12px; }
+.view-settings label { display: grid; padding: 4px 7px; gap: 4px; font-size: 13px; }
 .view-settings label:has(input[type="checkbox"]) { display: flex; align-items: center; }
+.view-settings input { accent-color: var(--accent); }
 
-.editor { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; }
-.editor.inspecting { grid-template-columns: minmax(140px, 0.85fr) minmax(0, 2fr) minmax(170px, 1fr); }
-.panel { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #151c25; }
-.scene-panel { border-inline-end: 1px solid #303d4d; }
-.properties { border-inline-start: 1px solid #303d4d; }
-.panel h2 { margin: 0; padding: 11px 12px; border-bottom: 1px solid #303d4d; font-size: 13px; font-weight: 650; }
-.scene-rows, .property-content { min-height: 0; overflow: auto; padding: 8px; }
+.editor { display: flex; position: relative; min-height: 0; }
+.panel { flex: none; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); }
+.scene-panel { width: var(--scene-width); max-width: 27%; }
+.properties { width: var(--properties-width); max-width: 27%; }
+.panel-divider { position: relative; flex: 0 0 5px; background: var(--surface); cursor: col-resize; touch-action: none; }
+.panel-divider::before { content: ""; position: absolute; inset-block: 0; inset-inline-start: 2px; width: 1px; background: var(--edge); }
+.panel-divider:hover::before, .panel-divider:focus-visible::before { background: var(--accent); }
+.panel h2 { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--edge); font-size: 13px; font-weight: 650; }
+.scene-rows, .property-content { min-height: 0; overflow: auto; padding: 5px; scrollbar-width: thin; }
 .scene-rows { flex: 1; }
-.scene-row { display: flex; align-items: center; gap: 3px; }
-.scene-row.hidden { color: #9aacb9; }
+.scene-row { display: flex; align-items: center; border-radius: 5px; padding-inline-end: 3px; }
+.scene-row:hover { background: var(--surface-raised); }
+.scene-row.selected { background: #24413f; color: var(--accent); }
+.scene-row.hidden { color: var(--text-muted); }
 .scene-row.hidden .node-name { text-decoration: line-through; }
-.expander, .expander-spacer { flex: 0 0 20px; }
-.expander, .node-name { border-color: transparent; background: transparent; }
-.expander { padding: 2px; }
-.node-name { min-width: 0; width: 100%; text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.node-name[aria-current="true"] { background: #203c3c; border-color: #519187; color: #b0f4e6; }
-.panel-actions { border-top: 1px solid #303d4d; padding: 8px; }
-.property-content { padding: 10px 12px; font-size: 13px; overflow-wrap: anywhere; }
+.expander, .expander-spacer { flex: 0 0 16px; }
+.expander { padding: 2px 0; }
+.node-name { min-width: 0; flex: 1; display: flex; align-items: center; gap: 7px; padding: 4px 3px; text-align: start; }
+.node-name:hover:not(:disabled), .expander:hover:not(:disabled) { background: transparent; }
+.node-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.node-icon { width: 9px; height: 9px; flex: none; border: 1px solid currentColor; opacity: .72; }
+.node-icon.group { border-radius: 2px; height: 7px; }
+.node-icon.mesh { transform: rotate(45deg) scale(.8); }
+.node-icon.bone { width: 4px; border-radius: 3px; transform: rotate(35deg); }
+.panel-actions { border-top: 1px solid var(--edge); padding: 6px; }
+.property-content { flex: 1; padding: 10px 12px; font-size: 13px; overflow-wrap: anywhere; }
+.inspector-pages { display: flex; min-height: 37px; padding: 0 6px; border-bottom: 1px solid var(--edge); }
+.inspector-pages button { flex: 1; padding: 5px 4px; border-radius: 0; white-space: nowrap; }
+.inspector-pages button[aria-pressed="true"] { background: transparent; border-bottom-color: var(--accent); }
+.diagnostic-count { margin-inline-start: 4px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .stats { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; margin: 0; }
 .stats dt, .muted { color: #aebdcc; }
 .stats dd { margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
 .stats .size-label, .stats .size-value { grid-column: 1 / -1; text-align: start; }
-.node-properties { margin-top: 14px; border-top: 1px solid #303d4d; padding-top: 12px; }
 .node-properties h3, .node-properties p { margin: 0 0 8px; font-size: 13px; }
 .material { display: grid; gap: 4px; border: 1px solid #303d4d; border-radius: 5px; padding: 8px; margin-top: 8px; }
 .material ul { margin: 0; padding: 0; list-style: none; }
@@ -792,25 +986,40 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 .texture-preview { margin: 8px 0; }
 .texture-preview img { display: block; max-width: 100%; border: 1px solid #425365; }
 .texture-preview figcaption { margin-top: 4px; color: #aebdcc; }
-.animation-bar { justify-content: flex-start; border-top: 1px solid #303d4d; font-size: 13px; }
+.animation-bar { justify-content: flex-start; flex-wrap: nowrap; border-top: 1px solid var(--edge); font-size: 13px; }
 .animation-bar select { max-width: 36%; }
-.timeline { flex: 1; min-width: 70px; accent-color: #aaf2e3; }
+.timeline { flex: 1; min-width: 30px; accent-color: var(--accent); }
 .loop { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
 .time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
-@media (max-width: 650px) {
-  .editor.inspecting { grid-template: minmax(0, 1.4fr) minmax(0, 1fr) / 1fr 1fr; }
-  .editor.inspecting .stage { grid-area: 1 / 1 / 2 / -1; }
-  .scene-panel, .properties { border-top: 1px solid #303d4d; }
-  .properties { border-inline-start: 0; }
+.narrow .panel {
+  position: absolute;
+  z-index: 2;
+  inset-block: 0;
+  inset-inline-end: 0;
+  max-width: min(85%, 400px);
+  border-inline-start: 1px solid var(--edge);
+  box-shadow: 0 0 24px #080b10b0;
 }
 
-.stage { position: relative; min-width: 0; overflow: hidden; background: #171e27; }
+.stage { position: relative; flex: 1; min-width: 0; overflow: hidden; background: #171d26; }
 .canvas-host { position: absolute; inset: 0; }
-.canvas-host canvas { display: block; width: 100%; height: 100%; }
-.view-tools { position: absolute; top: 12px; left: 16px; right: 16px; pointer-events: none; }
-.view-tools button { pointer-events: auto; }
-.view-tools select { pointer-events: auto; }
+.canvas-host > canvas:not(.orientation) { display: block; width: 100%; height: 100%; }
+.orientation { position: absolute; right: 10px; bottom: 10px; width: 64px; height: 64px; pointer-events: none; }
+.canvas-host:not(.show-orientation) .orientation { display: none; }
+.view-tools {
+  position: absolute;
+  z-index: 1;
+  top: 9px;
+  left: 9px;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+  background: var(--chrome);
+  white-space: nowrap;
+}
 .dragging { outline: 2px solid #aaf2e3; outline-offset: -2px; }
 
 .notice {
@@ -827,8 +1036,18 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
   pointer-events: none;
 }
 
-.statusbar { border-top: 1px solid #303d4d; color: #b3c3d1; font-size: 12px; }
-.model-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.empty-state { text-align: center; pointer-events: auto; }
+.empty-state p { margin: 8px 0 0; color: var(--text-muted); font-size: 13px; }
+.statusbar { z-index: 2; flex-wrap: nowrap; border-top: 1px solid var(--edge); color: var(--text-muted); font-size: 12px; padding-block: 1px; }
+.model-name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gestures { flex: 1; white-space: nowrap; }
+.backend-menu .active-backend { font-size: 12px; }
+.backend-menu .popup-content { top: auto; bottom: calc(100% + 5px); inset-inline-start: auto; inset-inline-end: 0; }
+@media (max-width: 460px) {
+  .gestures { display: none; }
+  .toolbar { gap: 4px; padding-inline: 6px; }
+  .panel-toggles { padding-inline-start: 4px; }
+}
 .messages {
   position: absolute;
   bottom: 12px;

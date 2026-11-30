@@ -21,6 +21,7 @@ import {
   RenderTarget,
   MeshStandardMaterial,
   PerspectiveCamera,
+  Quaternion,
   Raycaster,
   Scene,
   SkeletonHelper,
@@ -51,14 +52,32 @@ const fixedDirections = {
   top: new Vector3(0, 1, 0.00001),
 };
 
+function usableBounds(box: Box3) {
+  return !box.isEmpty() && [...box.min, ...box.max].every(Number.isFinite);
+}
+
 export function createViewport(host: HTMLElement, engine: RenderEngine, callbacks: {
   select: (id?: string) => void;
   playback: (time: number, playing: boolean) => void;
   measure: (distance?: number, hasPoint?: boolean) => void;
 }) {
   const { renderer } = engine;
-  renderer.setClearColor(new Color("#171e27"));
+  renderer.setClearColor(new Color("#171d26"));
   host.append(renderer.domElement);
+  const orientation = document.createElement("canvas");
+  orientation.className = "orientation";
+  orientation.width = orientation.height = 128;
+  orientation.setAttribute("role", "img");
+  orientation.setAttribute("aria-label", "视口坐标方向");
+  host.append(orientation);
+  const orientationContext = orientation.getContext("2d");
+  const orientationAxes = [
+    { label: "X", color: "#ed8a80", direction: new Vector3(1, 0, 0), tip: new Vector3() },
+    { label: "Y", color: "#a7d384", direction: new Vector3(0, 1, 0), tip: new Vector3() },
+    { label: "Z", color: "#85b6ef", direction: new Vector3(0, 0, 1), tip: new Vector3() },
+  ];
+  const priorOrientation = new Quaternion(0, 0, 0, 0);
+  const inverseOrientation = new Quaternion();
 
   const scene = new Scene();
   const defaultFov = 42;
@@ -74,7 +93,7 @@ export function createViewport(host: HTMLElement, engine: RenderEngine, callback
   controls.update();
   controls.saveState();
 
-  const grid = new GridHelper(20, 40, 0x526478, 0x303d4d);
+  const grid = new GridHelper(20, 40, 0x344453, 0x25303c);
   const axes = new AxesHelper(2.4);
   axes.position.y = 0.01;
   const keyLight = new DirectionalLight(0xe4f5ff, 3);
@@ -103,8 +122,12 @@ export function createViewport(host: HTMLElement, engine: RenderEngine, callback
   const solid = new MeshStandardMaterial({ color: 0xb3c2cb, roughness: 0.85 });
   const wireframe = new MeshBasicMaterial({ color: 0x9fe9da, wireframe: true });
   const selectionBox = new Box3();
-  const outline = new Box3Helper(selectionBox, 0x9ff8d9);
-  if (!Array.isArray(outline.material)) outline.material.depthTest = false;
+  const outline = new Box3Helper(selectionBox, 0x82d9cd);
+  if (!Array.isArray(outline.material)) {
+    outline.material.depthTest = false;
+    outline.material.transparent = true;
+    outline.material.opacity = 0.82;
+  }
   outline.renderOrder = 10;
   outline.visible = false;
   scene.add(outline);
@@ -230,8 +253,10 @@ export function createViewport(host: HTMLElement, engine: RenderEngine, callback
   }
 
   function fit(direction: Vector3, target = model ?? sample, initialBounds?: Box3) {
-    const bounds = initialBounds ?? new Box3().setFromObject(target);
-    if (bounds.isEmpty() && target !== model && model) bounds.setFromObject(model, true);
+    let bounds = initialBounds ?? new Box3().setFromObject(target);
+    if (!usableBounds(bounds) && target !== model && model) bounds = new Box3().setFromObject(model);
+    // 无效坐标仍可在诊断中查看，相机使用安全范围以保持视口可操作
+    if (!usableBounds(bounds)) bounds = new Box3().setFromObject(sample);
     const sphere = bounds.getBoundingSphere(new Sphere());
     const radius = Math.max(sphere.radius, 0.0001);
     const offset = radius * 1.15 / Math.sin(defaultFov * Math.PI / 360);
@@ -252,6 +277,31 @@ export function createViewport(host: HTMLElement, engine: RenderEngine, callback
     scheduleRender();
   }
 
+  // 朝向使用相机旋转更新，独立于场景坐标轴和模型截图
+  function drawOrientation() {
+    const context = orientationContext;
+    if (!context || priorOrientation.equals(camera.quaternion)) return;
+    priorOrientation.copy(camera.quaternion);
+    inverseOrientation.copy(priorOrientation).invert();
+    for (const axis of orientationAxes) axis.tip.copy(axis.direction).applyQuaternion(inverseOrientation);
+    orientationAxes.sort((a, b) => a.tip.z - b.tip.z);
+    context.clearRect(0, 0, 128, 128);
+    context.font = "600 20px Segoe UI, sans-serif";
+    context.textAlign = "center";
+    context.textBaseline = "middle";
+    context.lineWidth = 2;
+    for (const { label, color, tip } of orientationAxes) {
+      const x = 64 + tip.x * 33;
+      const y = 64 - tip.y * 33;
+      context.strokeStyle = context.fillStyle = color;
+      context.beginPath();
+      context.moveTo(64, 64);
+      context.lineTo(x, y);
+      context.stroke();
+      context.fillText(label, 64 + tip.x * 47, 64 - tip.y * 47);
+    }
+  }
+
   // 静止时不持续绘制，同一帧内的多次变化合并处理
   function scheduleRender() {
     if (frame !== undefined) return;
@@ -261,18 +311,19 @@ export function createViewport(host: HTMLElement, engine: RenderEngine, callback
       if (selected || joints?.visible) model?.updateMatrixWorld();
       if (selected) {
         selectionBox.setFromObject(selected);
-        if (selectionBox.isEmpty()) {
+        if (!usableBounds(selectionBox)) {
           const point = new Vector3().setFromMatrixPosition(selected.matrixWorld);
           const radius = controls.target.distanceTo(camera.position) * 0.012;
           selectionBox.setFromCenterAndSize(point, new Vector3().setScalar(radius));
         }
-        outline.visible = isVisible(selected);
+        outline.visible = usableBounds(selectionBox) && isVisible(selected);
       }
       if (joints?.visible) {
         updateMarkers(joints, 6, (index) => markerPosition.setFromMatrixPosition(bones[index].matrixWorld));
       }
       if (measurement.visible) updateMarkers(measurement, 8, (index) => measurePoints[index]);
       renderer.render(scene, camera);
+      drawOrientation();
       if (benchmark) {
         if (benchmark.previous !== undefined) benchmark.intervals.push(timestamp - benchmark.previous);
         benchmark.previous = timestamp;
@@ -395,7 +446,8 @@ export function createViewport(host: HTMLElement, engine: RenderEngine, callback
           if (object instanceof Bone) bones.push(object);
         });
         if (next?.animations.length) playback = createPlayback(model, callbacks.playback);
-        const bounds = initialBounds ?? new Box3().setFromObject(model);
+        const suppliedBounds = initialBounds ?? new Box3().setFromObject(model);
+        const bounds = usableBounds(suppliedBounds) ? suppliedBounds : new Box3();
         const scale = Math.max(bounds.getSize(new Vector3()).length() / 4, 0.0001);
         const center = bounds.getCenter(new Vector3());
         grid.position.set(center.x, bounds.isEmpty() ? 0 : bounds.min.y, center.z);
@@ -520,6 +572,7 @@ export function createViewport(host: HTMLElement, engine: RenderEngine, callback
       axes.dispose();
       engine.dispose();
       renderer.domElement.remove();
+      orientation.remove();
     },
   };
 }

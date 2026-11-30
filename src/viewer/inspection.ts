@@ -16,6 +16,7 @@ export function isRenderable(object: Object3D): object is Mesh | Line | Points {
 
 export function inspectScene(root: Object3D) {
   const nodes = new Map<string, Object3D>();
+  const sourceMaterials = new Map<string, Material[]>();
   let meshes = 0;
   let vertices = 0;
   let triangles = 0;
@@ -23,6 +24,9 @@ export function inspectScene(root: Object3D) {
 
   function visit(object: Object3D): SceneNode {
     nodes.set(object.uuid, object);
+    if (isRenderable(object)) {
+      sourceMaterials.set(object.uuid, Array.isArray(object.material) ? object.material : [object.material]);
+    }
     if (object instanceof Bone) bones++;
     if (object instanceof Mesh) {
       const copies = object instanceof InstancedMesh ? object.count : 1;
@@ -43,7 +47,7 @@ export function inspectScene(root: Object3D) {
   // 缓存几何包围盒，初次取景直接复用同一结果
   const box = new Box3().setFromObject(root);
   const size = box.isEmpty() ? null : box.getSize(new Vector3()).toArray();
-  return { tree, nodes, meshes, vertices, triangles, size, bones, box };
+  return { tree, nodes, sourceMaterials, meshes, vertices, triangles, size, bones, box };
 }
 
 export function inspectMaterials(object?: Object3D, originals?: ReadonlyMap<Mesh, Material | Material[]>) {
